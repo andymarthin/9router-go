@@ -38,6 +38,7 @@
   import { notifications } from './lib/notifications'
   import TerminalView from './components/TerminalView.svelte'
   import TokenSaverView from './components/TokenSaverView.svelte'
+  import MemoryView from './memory/MemoryView.svelte'
   import JailbreakView from './components/JailbreakView.svelte'
   import TopBar from './components/TopBar.svelte'
   import CommandPalette from './components/CommandPalette.svelte'
@@ -370,6 +371,7 @@
     analytics: { title: 'Usage & Analytics', description: 'Monitor your API usage, token consumption, and request logs' },
     quota: { title: 'Quota Tracker', description: 'Track and manage your API quota limits' },
     'token-saver': { title: 'Token Saver', description: 'Compress prompts and outputs to save tokens' },
+    memory: { title: 'Memory & Context Pruning', description: 'Project-scoped memory bank, shadow telemetry, and deterministic context compaction' },
     'cli-tools': { title: 'CLI Tools', description: 'Configure CLI tools and API keys' },
     'media-embedding': { title: 'Embedding Models', description: 'Vector embeddings and semantic retrieval' },
     'media-image': { title: 'Text to Image', description: 'Image generation and transformation models' },
@@ -577,6 +579,8 @@
               <QuotaTrackerView {connections} />
             {:else if activeTab === 'token-saver'}
               <TokenSaverView {settings} onRefresh={loadData} />
+            {:else if activeTab === 'memory'}
+              <MemoryView />
             {:else if activeTab === 'cli-tools'}
               <CliToolsView {apiKeys} onRefresh={loadData} />
             {:else if activeTab === 'media-embedding'}

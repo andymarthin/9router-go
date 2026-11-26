@@ -7,6 +7,7 @@ export type ActiveTab =
   | 'analytics'
   | 'quota'
   | 'token-saver'
+  | 'memory'
 // Cache Analytics and Compression Analytics are sections of the Usage page
 // (issue #200), not sidebar destinations. They keep their own paths so a
 // section stays linkable and survives a reload.
@@ -40,6 +41,7 @@ export const TAB_ROUTES: Record<ActiveTab, string> = {
   analytics: '/dashboard/usage',
   quota: '/dashboard/quota',
   'token-saver': '/dashboard/token-saver',
+  memory: '/memory',
   'usage-cache': '/dashboard/usage/cache',
   'usage-compression': '/dashboard/usage/compression',
   'cli-tools': '/dashboard/cli-tools',
@@ -110,6 +112,10 @@ const ROUTE_TO_TAB: Record<string, ActiveTab> = {
   // token saver
   '/dashboard/token-saver': 'token-saver',
   '/token-saver': 'token-saver',
+
+  // memory & context pruning
+  '/memory': 'memory',
+  '/dashboard/memory': 'memory',
 
   // cli-tools
   '/dashboard/cli-tools': 'cli-tools',
@@ -233,6 +239,7 @@ export function pathToTab(pathname: string): ActiveTab {
   if (normalized.includes('systemone')) return 'media-systemone'
   if (normalized.includes('media')) return 'media-web'
   if (normalized.includes('token-saver')) return 'token-saver'
+  if (normalized.includes('memory')) return 'memory'
   if (normalized.includes('cli-tools')) return 'cli-tools'
   if (normalized.includes('proxy-pools')) return 'proxy-pools'
   if (normalized.includes('skills')) return 'skills'
