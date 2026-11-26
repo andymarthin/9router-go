@@ -71,11 +71,12 @@ const (
 	EnvMemoryKeepRecentTurns     = "MEMORY_KEEP_RECENT_TURNS"
 	EnvMemoryMaxInjectedTokens   = "MEMORY_MAX_INJECTED_TOKENS"
 
-	HeaderProjectID    = "X-9Router-Project"
-	HeaderProjectIDAlt = "X-Project-ID"
-	HeaderMemoryBypass = "X-9Router-Memory"
-	HeaderMemoryShadow = "X-9Router-Memory-Shadow"
-	HeaderSessionID    = "X-Session-ID"
+	HeaderProjectID        = "X-9Router-Project"
+	HeaderProjectIDAlt     = "X-Project-ID"
+	HeaderMemoryBypass     = "X-9Router-Memory"
+	HeaderTokenSaverBypass = "X-9Router-Token-Saver"
+	HeaderMemoryShadow     = "X-9Router-Memory-Shadow"
+	HeaderSessionID        = "X-Session-ID"
 
 	DefaultProjectID = "global"
 )
@@ -152,7 +153,7 @@ func ExtractRequestMeta(r *http.Request, sessionID string) RequestMeta {
 		Headers:         r.Header.Clone(),
 		ProjectOverride: project,
 		SessionID:       sessionID,
-		Bypass:          IsBypassHeaderValue(r.Header.Get(HeaderMemoryBypass)),
+		Bypass:          IsBypassHeaderValue(r.Header.Get(HeaderMemoryBypass)) || IsBypassHeaderValue(r.Header.Get(HeaderTokenSaverBypass)),
 		ShadowOverride:  shadowOverride,
 	}
 }
