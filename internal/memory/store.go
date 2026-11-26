@@ -206,6 +206,18 @@ func (s *Store) Upsert(ctx context.Context, in UpsertMemoryInput) (*MemoryRecord
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
+	if scope == ScopeEpisodic {
+		if filePath, newKeys, ok := parseFileContextContent(content); ok {
+			rec, err := s.upsertFileContextLocked(ctx, projectID, filePath, newKeys, tagsJSON)
+			if err != nil {
+				return nil, err
+			}
+			if rec != nil {
+				return rec, nil
+			}
+		}
+	}
+
 	const upsertSQL = `
 		INSERT INTO memories (project_id, scope, content, content_hash, tags, token_count)
 		VALUES (?, ?, ?, ?, ?, ?)
@@ -228,6 +240,135 @@ func (s *Store) Upsert(ctx context.Context, in UpsertMemoryInput) (*MemoryRecord
 		return nil, fmt.Errorf("memory upsert readback: %w", err)
 	}
 	return rec, nil
+}
+
+type fileContextRow struct {
+	id      int64
+	content string
+}
+
+// upsertFileContextLocked merges episodic file-context entries for the same
+// (project_id, filePath) so additional config keys enrich one row instead of
+// creating near-duplicate memories.
+func (s *Store) upsertFileContextLocked(ctx context.Context, projectID, filePath string, newKeys []string, tagsJSON string) (*MemoryRecord, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("memory file-context tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	exactBare := formatFileContextContent(filePath, nil)
+	keyedLike := escapeSQLLike(fileContextPrefix+filePath+fileContextKeysSep) + "%"
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, content
+		FROM memories
+		WHERE project_id = ? AND scope = 'episodic'
+		  AND (content = ? OR content LIKE ? ESCAPE '\')
+		ORDER BY id ASC
+	`, projectID, exactBare, keyedLike)
+	if err != nil {
+		return nil, fmt.Errorf("memory file-context lookup: %w", err)
+	}
+
+	var existing []fileContextRow
+	for rows.Next() {
+		var r fileContextRow
+		if err := rows.Scan(&r.id, &r.content); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("memory file-context scan: %w", err)
+		}
+		if parsedPath, _, ok := parseFileContextContent(r.content); ok && parsedPath == filePath {
+			existing = append(existing, r)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("memory file-context rows: %w", err)
+	}
+	rows.Close()
+
+	if len(existing) == 0 {
+		return nil, nil
+	}
+
+	var mergedKeys []string
+	for _, r := range existing {
+		_, rowKeys, _ := parseFileContextContent(r.content)
+		mergedKeys = mergeFileContextKeys(mergedKeys, rowKeys, maxMergedFileContextKeys)
+	}
+	mergedKeys = mergeFileContextKeys(mergedKeys, newKeys, maxMergedFileContextKeys)
+
+	mergedContent := formatFileContextContent(filePath, mergedKeys)
+	mergedHash := ContentHash(mergedContent)
+	mergedTokens := EstimateTokens(mergedContent)
+
+	const selectByIDSQL = `
+		SELECT id, project_id, scope, content, content_hash, tags, token_count, created_at, last_used_at
+		FROM memories
+		WHERE id = ?
+	`
+
+	var nonEpisodicID int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT id
+		FROM memories
+		WHERE project_id = ? AND content_hash = ? AND scope != 'episodic'
+		LIMIT 1
+	`, projectID, mergedHash).Scan(&nonEpisodicID)
+	if err != nil && err != sql.ErrNoRows {
+		return nil, fmt.Errorf("memory file-context conflict check: %w", err)
+	}
+	if err == nil {
+		for _, r := range existing {
+			if _, delErr := tx.ExecContext(ctx, `DELETE FROM memories WHERE id = ?`, r.id); delErr != nil {
+				return nil, fmt.Errorf("memory file-context prune duplicate: %w", delErr)
+			}
+		}
+		if _, updErr := tx.ExecContext(ctx, `UPDATE memories SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?`, nonEpisodicID); updErr != nil {
+			return nil, fmt.Errorf("memory file-context touch non-episodic: %w", updErr)
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("memory file-context commit: %w", err)
+		}
+		rec, readErr := scanMemoryRecord(s.db.QueryRowContext(ctx, selectByIDSQL, nonEpisodicID))
+		if readErr != nil {
+			return nil, fmt.Errorf("memory file-context readback: %w", readErr)
+		}
+		return rec, nil
+	}
+
+	keepID := existing[0].id
+	for _, dup := range existing[1:] {
+		if _, delErr := tx.ExecContext(ctx, `DELETE FROM memories WHERE id = ?`, dup.id); delErr != nil {
+			return nil, fmt.Errorf("memory file-context delete duplicate: %w", delErr)
+		}
+	}
+	if _, updErr := tx.ExecContext(ctx, `
+		UPDATE memories
+		SET content = ?,
+			content_hash = ?,
+			token_count = ?,
+			last_used_at = CURRENT_TIMESTAMP,
+			tags = CASE WHEN ? != '[]' THEN ? ELSE tags END
+		WHERE id = ?
+	`, mergedContent, mergedHash, mergedTokens, tagsJSON, tagsJSON, keepID); updErr != nil {
+		return nil, fmt.Errorf("memory file-context update: %w", updErr)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("memory file-context commit: %w", err)
+	}
+
+	rec, readErr := scanMemoryRecord(s.db.QueryRowContext(ctx, selectByIDSQL, keepID))
+	if readErr != nil {
+		return nil, fmt.Errorf("memory file-context readback: %w", readErr)
+	}
+	return rec, nil
+}
+
+func escapeSQLLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }
 
 // GetByID fetches a single memory record by its decimal ID string.

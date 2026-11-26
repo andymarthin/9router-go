@@ -21,11 +21,14 @@ const (
 	// detached background goroutines never hang indefinitely.
 	DefaultExtractTimeout = 5 * time.Second
 
-	minConstraintChars = 20
-	maxCandidateChars  = 400
-	maxErrorSnippetLen = 160
-	maxFixSnippetLen   = 200
-	maxFileContextOut  = 3
+	minConstraintChars       = 20
+	maxCandidateChars        = 400
+	maxErrorSnippetLen       = 160
+	maxFixSnippetLen         = 200
+	maxFileContextOut        = 3
+	fileContextPrefix        = "Frequently referenced project file: "
+	fileContextKeysSep       = " (config keys: "
+	maxMergedFileContextKeys = 6
 )
 
 var (
@@ -41,16 +44,21 @@ var (
 	reStackNoise      = regexp.MustCompile(`(?i)(?:goroutine\s+\d+|traceback\s+\(most\s+recent|\bat\s+\S+\([^)]*:\d+:\d+\)|^\s*[\+\-]{3}\s+|^\s*@@\s+-\d+)`)
 
 	reErrorSignal = regexp.MustCompile(
-		`(?i)(?:\b(?:error:|failed:|panic:|fatal:|exception:|undefined:|cannot\s+find|no\s+such\s+file|` +
-			`permission\s+denied|connection\s+refused|syntax\s+error|type\s+error|import\s+error|` +
-			`exit\s+status\s+\d+|exit\s+code\s+\d+)\b|\b(?:ERR_[A-Z0-9_]+|SQLITE_[A-Z0-9_]+|` +
-			`ENOENT|EACCES|ECONNREFUSED|ETIMEDOUT|EADDRINUSE)\b)`,
+		`(?i)(?:\b(?:error|failed|panic|fatal|exception|undefined)\s*:|` +
+			`\b(?:cannot\s+find|no\s+such\s+file|permission\s+denied|connection\s+refused|` +
+			`syntax\s+error|type\s+error|import\s+error|exit\s+status\s+\d+|exit\s+code\s+\d+)\b|` +
+			`\b(?:ERR_[A-Z0-9_]+|SQLITE_[A-Z0-9_]+|ENOENT|EACCES|ECONNREFUSED|ETIMEDOUT|EADDRINUSE)\b)`,
 	)
 	reFixSignal = regexp.MustCompile(
-		`(?i)\b(?:fixed\s+by|resolved\s+by|the\s+fix\s+(?:is|was)|root\s+cause\s+(?:is|was)|` +
-			`solved\s+by|workaround:|fixed\s+(?:this|it|the\s+issue)\s+by|` +
-			`resolved\s+(?:this|it|the\s+issue)\s+by|changed\s+[^\n.;!?]{2,80}\s+to|` +
-			`switched\s+[^\n.;!?]{2,60}\s+to)\b`,
+		`(?i)(?:\b(?:fixed|resolved|solved|handled|mitigated)\s+(?:by|in|with|via)\b|` +
+			`\b(?:the\s+fix|root\s+cause)\s+(?:is|was)\b|` +
+			`\bcaused\s+by\b|` +
+			`\b(?:workaround|fix|solution|mitigation|root\s+cause)\s*:|` +
+			`\b(?:fixed|resolved)\s+(?:this|it|the\s+issue)\s+by\b|` +
+			`\b(?:changed|switched)\s+[^\n.;!?]{2,80}\s+to\b|` +
+			`\binstead\s+of\s+failing\b|` +
+			`\bto\s+(?:fix|resolve|prevent|avoid)\b|` +
+			`\b(?:prevent|avoid)\s+[^\n.;!?]{0,60}(?:error|failure|timeout|lock|busy|SQLITE_)\b)`,
 	)
 
 	reProjectFileToken = regexp.MustCompile(
@@ -384,15 +392,7 @@ func extractFrequentFileContext(msgs []NormalizedMessage, assistantResponse stri
 		keys := sortedKeys(st.keys, 4)
 		// Deliberately omit raw counts so repeated turns referencing the same
 		// file produce a stable content_hash for SQLite upsert deduplication.
-		if len(keys) > 0 {
-			out = append(out, fmt.Sprintf(
-				"Frequently referenced project file: %s (config keys: %s)",
-				st.path,
-				strings.Join(keys, ", "),
-			))
-		} else {
-			out = append(out, fmt.Sprintf("Frequently referenced project file: %s", st.path))
-		}
+		out = append(out, formatFileContextContent(st.path, keys))
 	}
 	return out
 }
@@ -551,4 +551,56 @@ func truncateAtWordBoundary(s string, maxLen int) string {
 		cut = cut[:idx]
 	}
 	return strings.TrimRight(cut, " ,;:-") + "..."
+}
+
+func formatFileContextContent(filePath string, keys []string) string {
+	if len(keys) > 0 {
+		return fileContextPrefix + filePath + fileContextKeysSep + strings.Join(keys, ", ") + ")"
+	}
+	return fileContextPrefix + filePath
+}
+
+func parseFileContextContent(content string) (filePath string, keys []string, ok bool) {
+	trimmed := strings.TrimSpace(content)
+	if !strings.HasPrefix(trimmed, fileContextPrefix) {
+		return "", nil, false
+	}
+	rest := strings.TrimPrefix(trimmed, fileContextPrefix)
+	if idx := strings.Index(rest, fileContextKeysSep); idx >= 0 {
+		filePath = strings.TrimSpace(rest[:idx])
+		if filePath == "" {
+			return "", nil, false
+		}
+		keysPart := strings.TrimSpace(rest[idx+len(fileContextKeysSep):])
+		keysPart = strings.TrimSuffix(keysPart, ")")
+		for _, raw := range strings.Split(keysPart, ",") {
+			if k := strings.TrimSpace(raw); k != "" {
+				keys = append(keys, k)
+			}
+		}
+		return filePath, keys, true
+	}
+	filePath = strings.TrimSpace(rest)
+	if filePath == "" {
+		return "", nil, false
+	}
+	return filePath, nil, true
+}
+
+func mergeFileContextKeys(existing, incoming []string, limit int) []string {
+	if limit <= 0 {
+		limit = maxMergedFileContextKeys
+	}
+	keySet := make(map[string]struct{}, len(existing)+len(incoming))
+	for _, k := range existing {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			keySet[trimmed] = struct{}{}
+		}
+	}
+	for _, k := range incoming {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			keySet[trimmed] = struct{}{}
+		}
+	}
+	return sortedKeys(keySet, limit)
 }

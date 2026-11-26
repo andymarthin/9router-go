@@ -141,3 +141,180 @@ func TestExtractAsync_DeduplicatesOnConflictAndSkipsSessions(t *testing.T) {
 		t.Fatalf("expected 1 deduplicated memory row, got %d: %+v", len(recs), recs)
 	}
 }
+
+func hasCandidateTag(c ExtractedCandidate, want string) bool {
+	for _, tag := range c.Tags {
+		if tag == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestExtractCandidates_TerseAndCavemanErrorFix(t *testing.T) {
+	t.Run("sqlite busy terse pragma reply", func(t *testing.T) {
+		msgs := []NormalizedMessage{
+			{
+				Role:    RoleUser,
+				Content: "SQLITE_BUSY: database is locked during concurrent background memory writes.",
+			},
+		}
+		assistantText := "- PRAGMA busy_timeout=5000: forces cross-connection/cross-process writers to wait up to 5s instead of failing immediately with SQLITE_BUSY."
+
+		got := ExtractCandidates(msgs, assistantText)
+		found := false
+		for _, c := range got {
+			if hasCandidateTag(c, "error-fix") && strings.Contains(c.Content, "SQLITE_BUSY") && strings.Contains(c.Content, "instead of failing") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected error-fix candidate for terse SQLITE_BUSY reply, got: %+v", got)
+		}
+	})
+
+	t.Run("colon label and prevent clauses", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			userText      string
+			assistantText string
+		}{
+			{
+				name:          "solution colon",
+				userText:      "Error: connection refused when dialing local Redis.",
+				assistantText: "Solution: start redis-server on port 6379 before running integration tests.",
+			},
+			{
+				name:          "caused by",
+				userText:      "panic: runtime error: invalid memory address or nil pointer dereference",
+				assistantText: "Caused by uninitialized store client during early bootstrap initialization.",
+			},
+			{
+				name:          "to prevent SQLITE_BUSY",
+				userText:      "SQLITE_BUSY: database is locked when tests run in parallel.",
+				assistantText: "To prevent SQLITE_BUSY, keep a single writer mutex around database mutations.",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := ExtractCandidates([]NormalizedMessage{{Role: RoleUser, Content: tc.userText}}, tc.assistantText)
+				found := false
+				for _, c := range got {
+					if hasCandidateTag(c, "error-fix") {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected error-fix candidate, got: %+v", got)
+				}
+			})
+		}
+	})
+
+	t.Run("negative non-fix explanation", func(t *testing.T) {
+		msgs := []NormalizedMessage{
+			{
+				Role:    RoleUser,
+				Content: "SQLITE_BUSY: database is locked",
+			},
+		}
+		assistantText := "That status code appears whenever two SQLite transactions contend for the write lock at the same time."
+
+		got := ExtractCandidates(msgs, assistantText)
+		for _, c := range got {
+			if hasCandidateTag(c, "error-fix") {
+				t.Fatalf("expected no error-fix candidate for descriptive non-fix reply, got: %+v", c)
+			}
+		}
+	})
+}
+
+func TestStoreUpsert_MergesEpisodicFileContextAndPreservesPinned(t *testing.T) {
+	ctx := context.Background()
+	_, store := openTestSQLite(t)
+
+	const projectID = "proj-file-context-merge"
+	const filePath = "internal/memory/engine.go"
+
+	first, err := store.Upsert(ctx, UpsertMemoryInput{
+		ProjectID: projectID,
+		Scope:     ScopeEpisodic,
+		Content:   "Frequently referenced project file: internal/memory/engine.go (config keys: MEMORY_COMPACTION_THRESHOLD, MEMORY_SHADOW_MODE)",
+		Tags:      []string{"file-context"},
+	})
+	if err != nil {
+		t.Fatalf("first Upsert: %v", err)
+	}
+
+	second, err := store.Upsert(ctx, UpsertMemoryInput{
+		ProjectID: projectID,
+		Scope:     ScopeEpisodic,
+		Content:   "Frequently referenced project file: internal/memory/engine.go (config keys: MEMORY_COMPACTION_THRESHOLD, MEMORY_ENABLED, MEMORY_SHADOW_MODE, MEMORY_MAX_TOKENS)",
+		Tags:      []string{"file-context"},
+	})
+	if err != nil {
+		t.Fatalf("second Upsert: %v", err)
+	}
+	if second.ID != first.ID {
+		t.Fatalf("expected merged row id %s, got %s", first.ID, second.ID)
+	}
+
+	recs, err := store.List(ctx, ListFilter{ProjectID: projectID, Scope: ScopeEpisodic})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 merged episodic row, got %d: %+v", len(recs), recs)
+	}
+
+	for _, key := range []string{"MEMORY_COMPACTION_THRESHOLD", "MEMORY_ENABLED", "MEMORY_MAX_TOKENS", "MEMORY_SHADOW_MODE"} {
+		if !strings.Contains(recs[0].Content, key) {
+			t.Fatalf("expected merged content %q to contain %q", recs[0].Content, key)
+		}
+	}
+
+	hits, err := store.Search(ctx, ListFilter{ProjectID: projectID, Query: "MEMORY_ENABLED"})
+	if err != nil {
+		t.Fatalf("Search MEMORY_ENABLED: %v", err)
+	}
+	if len(hits) != 1 || hits[0].ID != first.ID {
+		t.Fatalf("expected FTS5 search hit for merged key on id %s, got %+v", first.ID, hits)
+	}
+
+	// Verify pinned file-context row is never overwritten by an episodic upsert.
+	pinnedContent := formatFileContextContent("internal/memory/store.go", []string{"MEMORY_PINNED_ONLY"})
+	pinned, err := store.Upsert(ctx, UpsertMemoryInput{
+		ProjectID: projectID,
+		Scope:     ScopePinned,
+		Content:   pinnedContent,
+		Tags:      []string{"pinned"},
+	})
+	if err != nil {
+		t.Fatalf("pinned Upsert: %v", err)
+	}
+
+	episodicSibling, err := store.Upsert(ctx, UpsertMemoryInput{
+		ProjectID: projectID,
+		Scope:     ScopeEpisodic,
+		Content:   formatFileContextContent("internal/memory/store.go", []string{"MEMORY_EPISODIC_NEW"}),
+		Tags:      []string{"file-context"},
+	})
+	if err != nil {
+		t.Fatalf("episodic sibling Upsert: %v", err)
+	}
+	if episodicSibling.ID == pinned.ID {
+		t.Fatalf("expected episodic upsert not to overwrite pinned row %s", pinned.ID)
+	}
+
+	gotPinned, err := store.GetByID(ctx, pinned.ID)
+	if err != nil {
+		t.Fatalf("GetByID pinned: %v", err)
+	}
+	if gotPinned.Scope != ScopePinned || gotPinned.Content != pinnedContent {
+		t.Fatalf("pinned row mutated: %+v", gotPinned)
+	}
+	_ = filePath
+}
