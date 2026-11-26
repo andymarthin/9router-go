@@ -3,6 +3,8 @@ package chat
 import (
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/handlers/shared"
+	"9router/proxy/internal/log"
+	"9router/proxy/internal/memory"
 	"9router/proxy/internal/middleware"
 	"9router/proxy/internal/promptcache"
 	"9router/proxy/internal/providers"
@@ -65,6 +67,16 @@ func NewChatHandler(repo *db.Repo, ts ...*shared.TokenSaverConfig) *ChatHandler 
 			MaxEntryBytes: promptcache.DefaultMaxEntryBytes,
 		})
 	}
+	var memEngine *memory.Engine
+	if repo != nil && repo.RawDB() != nil && repo.Engine() == db.EngineSQLite {
+		if memStore, err := memory.NewStore(repo.RawDB()); err != nil {
+			log.Warn("memory", "store init failed", "error", err)
+		} else if eng, err := memory.NewEngine(memStore); err != nil {
+			log.Warn("memory", "engine init failed", "error", err)
+		} else {
+			memEngine = eng
+		}
+	}
 	// Provider-level admission control. Defaults only: the breaker is
 	// per-provider and the semaphore per provider:account:proxy, so neither
 	// needs per-connection configuration to be useful.
@@ -80,7 +92,17 @@ func NewChatHandler(repo *db.Repo, ts ...*shared.TokenSaverConfig) *ChatHandler 
 		Resilience:      resilience.DefaultController(),
 		stickyState:     make(map[string]*comboStickyState),
 		SessionAffinity: NewSessionAffinityStore(10000, 2*time.Hour),
+		memoryEngine:    memEngine,
 	}
+}
+
+// MemoryEngine returns the live embedded memory engine shared between the chat
+// request pipeline and the /api/memory/* dashboard endpoints.
+func (h *ChatHandler) MemoryEngine() *memory.Engine {
+	if h == nil {
+		return nil
+	}
+	return h.memoryEngine
 }
 
 // SetRateLimiter attaches the process-wide rate limiter so the metering path

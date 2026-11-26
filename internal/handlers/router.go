@@ -14,6 +14,7 @@ import (
 	"9router/proxy/internal/handlers/shared"
 	"9router/proxy/internal/handlers/sso"
 	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/memory"
 	"9router/proxy/internal/middleware"
 	"9router/proxy/internal/observ"
 	"9router/proxy/internal/usagetracker"
@@ -336,6 +337,17 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 
 	// Compression Analytics
 	r.Get("/api/analytics/compression", dashH.HandleGetCompressionAnalytics)
+
+	// Embedded Memory & Context-Pruning Management API
+	if chatH != nil && chatH.MemoryEngine() != nil {
+		memory.RegisterRoutes(r, chatH.MemoryEngine())
+	} else if repo != nil && repo.RawDB() != nil && repo.Engine() == db.EngineSQLite {
+		if memStore, err := memory.NewStore(repo.RawDB()); err == nil {
+			if memEngine, err := memory.NewEngine(memStore); err == nil {
+				memory.RegisterRoutes(r, memEngine)
+			}
+		}
+	}
 
 	// Per-model circuit breaker (one provider/model pair, distinct from the
 	// provider breaker). Registered here and in dashboard.RegisterRoutes (a
@@ -729,6 +741,7 @@ func SetupServerRouter(r chi.Router, repo *db.Repo, ts *TokenSaverConfig) *chat.
 	r.Get("/providers", webH.ServeHTTP)
 	r.Get("/usage", webH.ServeHTTP)
 	r.Get("/quota", webH.ServeHTTP)
+	r.Get("/memory", webH.ServeHTTP)
 	r.HandleFunc("/assets/*", webH.ServeHTTP)
 	r.HandleFunc("/providers/*", webH.ServeHTTP)
 	r.HandleFunc("/icons/*", webH.ServeHTTP)

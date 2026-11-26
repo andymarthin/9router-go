@@ -11,6 +11,7 @@ import (
 	"9router/proxy/internal/config"
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/log"
+	"9router/proxy/internal/memory"
 	"9router/proxy/internal/translator"
 	"9router/proxy/internal/vault"
 )
@@ -72,6 +73,16 @@ func ProvideDatabase(lc fx.Lifecycle, cfg *config.Config) (*sql.DB, error) {
 		_, statErr := conn.Exec("SELECT 1")
 		if statErr == nil {
 			return nil, fmt.Errorf("database leases: %w", err)
+		}
+	}
+
+	// Additive embedded memory & context-pruning tables/FTS5/config (SQLite).
+	if db.CurrentEngine() == db.EngineSQLite {
+		if _, memErr := memory.NewStore(conn); memErr != nil {
+			_, statErr := conn.Exec("SELECT 1")
+			if statErr == nil {
+				log.Warn("db", "memory schema init failed", "error", memErr)
+			}
 		}
 	}
 

@@ -7,6 +7,7 @@ import (
 
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/handlers/shared"
+	"9router/proxy/internal/memory"
 	"9router/proxy/internal/middleware"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/promptcache"
@@ -96,6 +97,9 @@ type ChatHandler struct {
 	// SessionAffinity pins client sessions to upstream connection accounts.
 	sessionAffinityMu sync.Mutex
 	SessionAffinity   *SessionAffinityStore
+	// memoryEngine provides project-scoped memory retrieval, prefix-safe pruning,
+	// telemetry, and live runtime config shared with the dashboard API.
+	memoryEngine *memory.Engine
 }
 
 // Type aliases for shared types

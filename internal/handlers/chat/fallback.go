@@ -5,6 +5,7 @@ import (
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/headroom"
 	"9router/proxy/internal/log"
+	"9router/proxy/internal/memory"
 	"9router/proxy/internal/middleware"
 	"9router/proxy/internal/observ"
 	"9router/proxy/internal/providers"
@@ -802,6 +803,33 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// Messages endpoint both answer in Claude, but only Anthropic's wants the
 	// beta query, the OAuth cloaking and the beta-flag merge below.
 	upstreamClaude := isAnthropic || servesClaudeMessages(provider, providerCfg)
+	var memRes *memory.ProcessResult
+	var memOrigMsgs []memory.NormalizedMessage
+	var memMeta memory.RequestMeta
+	if h.memoryEngine != nil && !handlerutil.IsProbeContext(ctx) {
+		memMeta, _ = memory.RequestMetaFromContext(ctx)
+		if memMeta.SessionID == "" {
+			memMeta.SessionID = handlerutil.GetSessionID(ctx)
+		}
+		memMeta.Provider = provider
+		memMeta.Model = model
+		memMeta.Endpoint = endpoint
+		if TokenSaverBypassEnabled(ctx) {
+			memMeta.Bypass = true
+		}
+		wireFmt := memory.WireFormatOpenAI
+		if claudeNative {
+			wireFmt = memory.WireFormatAnthropic
+		}
+		nextBody, res, origMsgs, memErr := h.memoryEngine.ProcessBody(ctx, memMeta, body, wireFmt)
+		if memErr != nil {
+			log.Warn("memory", "process request failed", "error", memErr)
+		} else {
+			body = nextBody
+			memRes = res
+			memOrigMsgs = origMsgs
+		}
+	}
 	compressStart := time.Now()
 	pipedBody, origTokens, savedTokens, savedPct := h.applyTokenSavers(ctx, body, claudeNative)
 	compressDurMs := int(time.Since(compressStart).Milliseconds())
@@ -1509,6 +1537,24 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		}
 		logInfo.ConnName, logInfo.ConnEmail = identityNames(h.connIdentityKVOr(f, connectionID))
 		h.logUsage(ctx, logInfo, usage, latencyMs, body, metrics)
+		if h.memoryEngine != nil && memRes != nil && !memRes.Bypassed {
+			h.memoryEngine.RecordTelemetryAsync(memory.TelemetryEvent{
+				SessionID:             memMeta.SessionID,
+				ProjectID:             memRes.ProjectID,
+				RawInputTokens:        memRes.RawInputTokens,
+				ForwardedInputTokens:  memRes.ForwardedInputTokens,
+				CachedTokens:          usage.GetCachedTokens(),
+				InjectedMemoryTokens:  memRes.InjectedMemoryTokens,
+				RedundantRefetchCount: memRes.RedundantRefetchCount,
+				ProxyLatencyMs:        memRes.ProxyLatencyMs,
+				ShadowMode:            memRes.ShadowMode,
+			})
+			assistantText := ""
+			if metrics != nil && metrics.ResponseBuf.Len() > 0 {
+				assistantText = memory.ExtractAssistantResponseText(metrics.ResponseBuf.Bytes())
+			}
+			h.memoryEngine.ExtractAsync(ctx, memMeta, memRes.ProjectID, memOrigMsgs, assistantText)
+		}
 		metrics.ResponseBuf.Reset()
 		fwdErr = nil
 		return nil
