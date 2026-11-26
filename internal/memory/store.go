@@ -110,7 +110,7 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 
 	ddl := []string{
 		`CREATE TABLE IF NOT EXISTS memories (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			id INTEGER PRIMARY KEY,
 			project_id TEXT NOT NULL,
 			scope TEXT NOT NULL CHECK(scope IN ('pinned','episodic','global')),
 			content TEXT NOT NULL,
@@ -145,7 +145,7 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 			VALUES (new.id, new.content, COALESCE(new.tags, ''));
 		END;`,
 		`CREATE TABLE IF NOT EXISTS memory_telemetry (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			id INTEGER PRIMARY KEY,
 			session_id TEXT,
 			project_id TEXT,
 			raw_input_tokens INTEGER,
